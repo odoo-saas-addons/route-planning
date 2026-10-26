@@ -4,7 +4,7 @@
 
 from odoo import Command
 from odoo.exceptions import UserError
-from odoo.tests import RecordCapturer, users
+from odoo.tests import RecordCapturer, new_test_user, users
 from odoo.tools import mute_logger
 
 from odoo.addons.route_planning.tests.common import RouteCommon
@@ -166,6 +166,35 @@ class TestRoutePlanningStock(RouteCommon):
         incident_type = self.env.ref("route_planning_stock.route_incident_cancel")
         self.assertEqual(checkpoint.state, "incident")
         self.assertEqual(checkpoint.incident_type_id, incident_type)
+        self.assertEqual(checkpoint.route_id.state, "done")
+
+    @mute_logger("odoo.models.unlink")
+    def test_action_cancel_draft_route(self):
+        """Cancelling a picking of a draft route keeps it in draft,
+        so it can still be planned with the remaining checkpoints."""
+        picking_2 = self.picking.copy(
+            {"partner_id": self.partner_2.id, "route_area_id": self.area_north.id}
+        )
+        self.picking.button_validate()
+        next_picking = self.picking._get_next_transfers()
+        next_picking.do_print_picking()
+        picking_2.button_validate()
+        next_picking2 = picking_2._get_next_transfers()
+        route = next_picking.route_checkpoint_ids.route_id
+        self.assertEqual(route, next_picking2.route_checkpoint_ids.route_id)
+        next_picking.action_cancel()
+        self.assertEqual(route.state, "draft")
+        route.action_planned()
+        self.assertEqual(route.state, "planned")
+        checkpoint = next_picking.route_checkpoint_ids
+        checkpoint2 = next_picking2.route_checkpoint_ids
+        self.assertEqual(checkpoint.state, "incident")
+        self.assertEqual(checkpoint2.state, "planned")
+        self.assertGreater(checkpoint2.sequence, checkpoint.sequence)
+        route.action_draft()
+        self.assertEqual(route.state, "draft")
+        self.assertEqual(checkpoint.state, "incident")
+        self.assertEqual(checkpoint2.state, "draft")
 
     @mute_logger("odoo.models.unlink")
     def test_action_picking_done(self):
@@ -289,3 +318,25 @@ class TestRoutePlanningStock(RouteCommon):
         self.assertEqual(backorder.move_ids.product_uom_qty, 4.0)
         self.assertEqual(backorder.route_area_id, self.area_north)
         self.assertTrue(backorder.has_route_planning)
+
+    def test_auto_route_multi_user_followers(self):
+        """Two users with the minimum route permissions create pickings for the
+        same area: only one route is created and both users follow it."""
+        groups = "route_planning.group_route_planning_user,stock.group_stock_user"
+        user_a = new_test_user(self.env, "route_stock_user_a", groups=groups)
+        user_b = new_test_user(self.env, "route_stock_user_b", groups=groups)
+        picking_b = self.picking.copy(
+            {"partner_id": self.partner_2.id, "route_area_id": self.area_north.id}
+        )
+        with RecordCapturer(
+            self.env["route.route"], [("route_area_id", "=", self.area_north.id)]
+        ) as capture:
+            self.picking.with_user(user_a).button_validate()
+            # To prevent the next lines from being added to the same picking
+            self.picking._get_next_transfers().with_user(user_a).do_print_picking()
+            picking_b.with_user(user_b).button_validate()
+        route = capture.records
+        self.assertEqual(len(route), 1)
+        self.assertEqual(len(route.checkpoint_ids), 2)
+        self.assertIn(user_a.partner_id, route.message_partner_ids)
+        self.assertIn(user_b.partner_id, route.message_partner_ids)
